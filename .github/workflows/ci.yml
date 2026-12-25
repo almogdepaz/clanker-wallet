@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  node:
+    name: Node — typecheck + test + build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+      - run: npm run typecheck
+      # before the tests: the cli tests run bin/, which loads dist/
+      - run: npm run build
+      - run: npm test
+      - run: npm pack --dry-run
+
+  python:
+    name: Python — typecheck + test
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      # the cross-language crypto tests run the TypeScript sources with bun; without it they are skipped
+      - uses: oven-sh/setup-bun@v2
+      - run: npm ci
+      - run: cd python && pip install -e '.[dev]'
+      - run: cd python && mypy clanker_wallet
+      - run: cd python && pytest tests/ -v

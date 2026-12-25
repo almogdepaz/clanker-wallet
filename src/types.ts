@@ -22,6 +22,8 @@ export interface X402Context {
   pay_to: string
   asset: string
   amount: string
+  /** ISO 8601 UTC: a signature made after this is not used, although the signed terms stay valid for longer */
+  expires_at?: string
 }
 
 /** optional context about the transaction */

@@ -2,7 +2,7 @@ import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest'
 import { randomBytes } from 'node:crypto'
 import { ClankerWallet } from './client.js'
 import { toHex } from './crypto.js'
-import { createMcpServer, MAX_WAIT_SECONDS, MCP_TOOLS, REQUEST_STATUSES, type SavedPairing } from './mcp.js'
+import { createMcpServer, INSTRUCTIONS, MAX_WAIT_SECONDS, MCP_TOOLS, REQUEST_STATUSES, type SavedPairing } from './mcp.js'
 import { joinAsHuman, startTestRelay, type TestHuman, type TestRelay } from './testRelay.js'
 
 const TO = '0x2222222222222222222222222222222222222222'
@@ -163,6 +163,33 @@ describe('x402 tools', () => {
       vi.useRealTimers()
     }
   })
+  it('never pays with a signature that arrives after the request expired', async () => {
+    vi.useFakeTimers()
+    let approve!: () => void
+    const approval = new Promise<void>(resolve => { approve = resolve })
+    const url = 'https://service.example/paid'
+    const requirement = { scheme: 'exact', network: 'eip155:8453', amount: '10000', asset: '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913', payTo: TO, maxTimeoutSeconds: 60, extra: { name: 'USD Coin', version: '2' } }
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response('{}', { status: 402, headers: { 'payment-required': Buffer.from(JSON.stringify({ x402Version: 2, resource: { url }, accepts: [requirement] })).toString('base64') } }))
+    const { call } = server({ evm: evmPairing('a'.repeat(64)) }, {
+      requestTtlMs: 100,
+      onWallet: wallet => {
+        vi.spyOn(wallet, 'requestSignTypedData').mockImplementation(async () => {
+          (wallet as any).emit('request_sent', { request_id: 'late-signature' })
+          await approval
+          return '0x' + 'ab'.repeat(65)
+        })
+      },
+    })
+    try {
+      const { request_id } = (await call('x402_fetch', { url, max_amount: '0.01', reason: 'read' })).body
+      await vi.advanceTimersByTimeAsync(100)
+      expect((await call('get_request', { request_id })).body).toEqual({ request_id, status: 'expired' })
+      approve()
+      await vi.advanceTimersByTimeAsync(0)
+      expect((await call('get_request', { request_id })).body).toEqual({ request_id, status: 'expired' })
+      expect(fetch).toHaveBeenCalledTimes(1)
+    } finally { fetch.mockRestore(); vi.useRealTimers() }
+  })
   it('retains the final result when an already-started paid retry outlives the approval deadline', async () => {
     const h = await human(req => ({ request_id: req.request_id, status: 'approved', signature: '0x' + 'ab'.repeat(65) }))
     const { call } = server({ evm: evmPairing(h.room) })
@@ -200,6 +227,24 @@ describe('x402 tools', () => {
       expect(fetch).toHaveBeenCalledTimes(2)
       expect(h.requests[0]).toMatchObject({ sign: { method: 'eth_signTypedData_v4' }, context: { x402: { amount: '10000' } } })
       expect(Date.parse(sent.body.expires_at) - Date.now()).toBeLessThanOrEqual(600000)
+      // the review page needs the approval deadline: the signed terms stay valid for longer
+      const deadline = Date.parse(h.requests[0].context.x402.expires_at)
+      expect(Math.abs(deadline - Date.parse(sent.body.expires_at))).toBeLessThan(1000)
+    } finally { fetch.mockRestore() }
+  })
+  it('refuses a from other than the paired wallet, and accepts the paired one', async () => {
+    const h = await human(req => ({ request_id: req.request_id, status: 'rejected' }))
+    const { call } = server({ evm: evmPairing(h.room) })
+    const url = 'https://service.example/paid'
+    const requirement = { scheme: 'exact', network: 'eip155:8453', amount: '10000', asset: '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913', payTo: TO, maxTimeoutSeconds: 60, extra: { name: 'USD Coin', version: '2' } }
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response('{}', { status: 402, headers: { 'payment-required': Buffer.from(JSON.stringify({ x402Version: 2, resource: { url }, accepts: [requirement] })).toString('base64') } }))
+    try {
+      const args = { url, max_amount: '0.01', reason: 'read' }
+      const other = await call('x402_fetch', { ...args, from: TO })
+      expect(other).toMatchObject({ isError: true, text: expect.stringContaining('is not the paired wallet') })
+      expect((await call('x402_fetch', { ...args, from: 7 })).text).toContain('invalid from')
+      expect(sentTo(h.room)).toHaveLength(0)
+      expect((await call('x402_fetch', { ...args, from: evmPairing(h.room).wallet })).body).toMatchObject({ status: 'pending' })
     } finally { fetch.mockRestore() }
   })
 })
@@ -297,6 +342,19 @@ describe('mcp protocol', () => {
     const { result: init } = await rpc('initialize', { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 't', version: '1' } })
     expect(init.instructions).toContain('x402_fetch')
     expect(init.instructions).toContain('never open it yourself')
+  })
+
+  it('tells the assistant it is not woken by an answer, and that an x402 approval window is short', async () => {
+    const { result } = await rpc('tools/list')
+    const byName = Object.fromEntries(result.tools.map((t: any) => [t.name, t]))
+    const { result: init } = await rpc('initialize', { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 't', version: '1' } })
+    expect(init.instructions).toBe(INSTRUCTIONS)
+    for (const text of [INSTRUCTIONS, byName.get_request.description]) expect(text).toContain('You are not notified when the human answers')
+    expect(byName.x402_fetch.description).toContain('about 10 minutes')
+    expect(byName.x402_fetch.description).toContain('tell you as soon as they have signed')
+    expect(byName.get_request.description).toContain('about 10 minutes for x402_fetch')
+    expect(byName.get_request.description).toContain('expired x402 payment was not sent')
+    expect(byName.x402_fetch.inputSchema.properties.from).toEqual(byName.request_evm_tx.inputSchema.properties.from)
   })
 
   it('offers an optional from (the wallet to send from) on both request tools, described the same way', async () => {
