@@ -37,6 +37,9 @@ export interface X402HttpResult {
   error?: string; pending?: boolean
 }
 
+/** exactly what Date.toISOString() writes */
+const isIsoInstant = (v: unknown): boolean => typeof v === 'string' && !Number.isNaN(Date.parse(v)) && new Date(v).toISOString() === v
+
 /** Structured context is inert metadata, bounded independently of the complete signed-request budget. */
 export function x402ContextError(value: unknown): string | undefined {
   if (!object(value)) return 'invalid x402 context: expected an object'
@@ -47,6 +50,7 @@ export function x402ContextError(value: unknown): string | undefined {
   }
   try { if (new URL(value.resource_url as string).protocol !== 'https:') throw new Error() } catch { return 'invalid x402 resource_url' }
   if (!/^eip155:[1-9][0-9]*$/.test(value.network as string) || !isChecksumAddress(value.pay_to as string) || !isChecksumAddress(value.asset as string) || !/^[0-9]{1,78}$/.test(value.amount as string) || BigInt(value.amount as string) <= 0n || BigInt(value.amount as string) >= 2n ** 256n) return 'invalid x402 payment context'
+  if (value.expires_at !== undefined && !isIsoInstant(value.expires_at)) return 'invalid x402 context field: expires_at'
 }
 
 /** Agent credentials must not reach a different origin via redirects or a caller-supplied payment header. */
@@ -148,14 +152,15 @@ export async function prepareX402(response: X402HttpResponse, fetchedUrl: string
     message: { from, to: selected.payTo, value: selected.amount, // now−600 follows the pinned official v1 client; v2 uses 0. The reference facilitator imposes no maxTimeoutSeconds-based upper bound.
     validAfter: String(Math.max(0, created - 600)), validBefore: String(created + 600 + selected.maxTimeoutSeconds), nonce: '0x' + toHex(crypto.getRandomValues(new Uint8Array(32))) },
   }
-  const context: X402Context = { resource_url: fetchedUrl, network: selected.network, pay_to: selected.payTo, asset: selected.asset, amount: selected.amount }
+  const expires_at = created * 1000 + X402_APPROVAL_MS
+  const context: X402Context = { resource_url: fetchedUrl, network: selected.network, pay_to: selected.payTo, asset: selected.asset, amount: selected.amount, expires_at: new Date(expires_at).toISOString() }
   if (required.resource.url !== fetchedUrl) context.server_resource_url = required.resource.url.slice(0, 2048)
   for (const [source, target, cap] of [['description', 'description', 1024], ['serviceName', 'service_name', 32]] as const) {
     if (typeof required.resource[source] === 'string') context[target] = required.resource[source].slice(0, cap)
   }
   const contextError = x402ContextError(context)
   if (contextError) throw new X402Error(contextError)
-  return { version: 2, accepted: selected, resource: required.resource, ...(required.extensions !== undefined && { extensions: required.extensions }), chain_id, typed_data, context, expires_at: (created + 600) * 1000 }
+  return { version: 2, accepted: selected, resource: required.resource, ...(required.extensions !== undefined && { extensions: required.extensions }), chain_id, typed_data, context, expires_at }
 }
 
 export function x402PaymentHeader(payment: X402Payment, signature: string): string {

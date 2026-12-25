@@ -183,7 +183,7 @@ export const MCP_TOOLS = [
   },
   {
     name: 'x402_fetch',
-    description: 'Fetch an HTTPS resource. For x402 v2 exact EVM eip3009 payments, the human signs every payment in their wallet. max_amount is a decimal token-unit ceiling, never an auto-pay budget. Returns a free HTTP result or a pending request with review_url; show review_url to the user as a link (never open it yourself: only their browser can show the request), then get_request returns the single paid retry result. No redirects are followed.',
+    description: 'Fetch an HTTPS resource. For x402 v2 exact EVM eip3009 payments, the human signs every payment in their wallet. max_amount is a decimal token-unit ceiling, never an auto-pay budget. Returns a free HTTP result or a pending request with review_url; show review_url to the user as a link (never open it yourself: only their browser can show the request). They have about 10 minutes (until expires_at): ask them to tell you as soon as they have signed, then call get_request right away, which returns the single paid retry result. No redirects are followed.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -193,6 +193,7 @@ export const MCP_TOOLS = [
         body: { type: 'string', description: 'at most 16384 UTF-8 bytes; not allowed with GET' },
         max_amount: { type: 'string', description: 'required positive decimal token-unit ceiling, e.g. "0.10"; trusted token decimals, never rounded' },
         reason: CONTEXT_PROPERTIES.reason,
+        ...FROM_PROPERTY,
       },
       required: ['url', 'max_amount', 'reason'],
     },
@@ -203,8 +204,10 @@ export const MCP_TOOLS = [
     description: 'Get the outcome of a request: pending, approved (with signature for signing, or tx_hash for transactions; a chia send may have none, so check the recipient\'s balance), rejected, failed (with error), unknown (with error) or expired. ' +
       `The human may take minutes to answer: pass wait_seconds (at most ${MAX_WAIT_SECONDS}) to wait for it, and call again while it is pending. ` +
       'unknown means the request was delivered but this server lost its relay connection: the human may still approve it, so ask them before sending it again. ' +
-      'expired means this server stopped waiting, 1 hour after sending; after a restart it no longer knows earlier request ids. ' +
-      'In both cases the human may still approve it in their wallet, so ask them before sending it again.',
+      'You are not notified when the human answers: if it is still pending when you end your turn, ask them to tell you once they have answered, then call this again. ' +
+      'expired means this server stopped waiting at expires_at: 1 hour after sending, or about 10 minutes for x402_fetch. After a restart it no longer knows earlier request ids. ' +
+      'In both cases the human may still approve it in their wallet, so ask them before sending it again. ' +
+      'The exception: an expired x402 payment was not sent and will not be, so you can call x402_fetch again.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -255,10 +258,11 @@ export const MCP_TOOLS = [
   },
 ]
 
-const INSTRUCTIONS = 'clanker-wallet sends transaction and signature requests to a human, who approves or rejects each one in their own wallet; ' +
+export const INSTRUCTIONS = 'clanker-wallet sends transaction and signature requests to a human, who approves or rejects each one in their own wallet; ' +
   'you never hold keys. Call list_pairings to see which chains you can use, request_evm_tx, request_transfer, request_token_transfer, request_sign_message, request_sign_typed_data or x402_fetch to ask, ' +
   'show the returned review_url to the user as a link (never open it yourself: only their browser can show the request), ' +
-  'and call get_request (with wait_seconds) until the request is no longer pending.'
+  'and call get_request (with wait_seconds) until the request is no longer pending. ' +
+  'You are not notified when the human answers: if you end your turn while it is pending, ask them to tell you once they have answered, then call get_request again.'
 
 /** what get_request reports, in the order the docs list them */
 export const REQUEST_STATUSES = ['pending', 'approved', 'rejected', 'failed', 'unknown', 'expired'] as const
@@ -494,6 +498,7 @@ export function createMcpServer(options: McpServerOptions): { handleLine: (line:
   const TOOL_HANDLERS: Record<string, (args: Record<string, unknown>, cancelled: AbortSignal) => ToolResult | Promise<ToolResult>> = {
     x402_fetch: async (args, cancelled) => {
       const context = contextFrom(args)
+      const from = fromArg(args)
       const input = validateX402Fetch(args)
       if (typeof args.max_amount !== 'string' || args.max_amount.length > 400 || !/^(0|[1-9][0-9]*)(\.[0-9]+)?$/.test(args.max_amount) || !/[1-9]/.test(args.max_amount)) throw new X402Error('max_amount must be a positive decimal token-unit string')
       const response = await fetchX402(input, chainOptions)
@@ -502,7 +507,7 @@ export function createMcpServer(options: McpServerOptions): { handleLine: (line:
       if (!pairing) return toolError(NOT_PAIRED.evm)
       const payment = await prepareX402(response, input.url, args.max_amount, pairing.wallet ?? '', chainOptions)
       context.x402 = payment.context
-      return submit('evm', undefined, cancelled, (wallet, limits) => wallet.requestSignTypedData({ chain_id: payment.chain_id, typed_data: payment.typed_data, context, ...limits }), true, Math.min(ttl, X402_APPROVAL_MS, payment.expires_at - Date.now()), signature => retryX402(input, payment, signature, chainOptions))
+      return submit('evm', from, cancelled, (wallet, limits) => wallet.requestSignTypedData({ chain_id: payment.chain_id, typed_data: payment.typed_data, context, ...limits }), true, Math.min(ttl, X402_APPROVAL_MS, payment.expires_at - Date.now()), signature => retryX402(input, payment, signature, chainOptions))
     },
     request_sign_message: (args, cancelled) => {
       const context = contextFrom(args)

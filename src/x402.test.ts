@@ -16,6 +16,8 @@ describe('x402 bounded HTTP and authorization', () => {
     expect(x402.x402ContextError(context)).toBeUndefined()
     for (const change of [{ amount: '1.5' }, { asset: 'bad' }, { pay_to: 42 }, { resource_url: 'http://private/' }, { description: 'a'.repeat(1025) }, { service_name: 2 }, { network: 'solana:mainnet' }, { server_resource_url: 2 }]) expect(x402.x402ContextError({ ...context, ...change })).toMatch(/x402/)
     expect(x402.x402ContextError({})).toMatch(/x402/)
+    expect(x402.x402ContextError({ ...context, expires_at: '2033-05-18T03:43:20.000Z' })).toBeUndefined()
+    for (const expires_at of ['', 'soon', '2033-05-18', 2_000_000_600_000, null]) expect(x402.x402ContextError({ ...context, expires_at })).toMatch(/expires_at/)
   })
   it('selects the first supported exact EVM eip3009 offer, uses trusted decimals and echoes wire data', async () => {
     const v = required([{ ...requirement, scheme: 'upto' }, { ...requirement, network: 'solana:foo' }, requirement], { extensions: { custom: { info: { text: 'é' }, schema: {} } } })
@@ -36,6 +38,7 @@ describe('x402 bounded HTTP and authorization', () => {
       expect(result.typed_data.message.validAfter).toBe('1999999400')
       expect(result.typed_data.message.validBefore).toBe('2000000660')
       expect(result.expires_at).toBe(2_000_000_600_000)
+      expect(result.context.expires_at).toBe('2033-05-18T03:43:20.000Z')
       vi.setSystemTime(2_000_000_660_000)
       const fetch = vi.fn()
       await expect(x402.retryX402({ url, method: 'GET', headers: {} }, result, '0x' + 'ab'.repeat(65), { fetch })).rejects.toThrow('authorization expired')
